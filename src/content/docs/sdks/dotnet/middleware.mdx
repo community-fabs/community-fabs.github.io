@@ -164,7 +164,7 @@ public sealed class HeaderMiddleware(string name, string value) : IPlayFabMiddle
 ```
 
 <Aside type="caution">
-  PlayFab may reject requests with unexpected headers or malformed request bodies, so be cautious when modifying requests via middleware. Always refer to the API documentation to ensure your headers and payloads are allowed.
+  PlayFab does not validate request headers, so an unexpected one will not by itself make the API reject the call. The real limit is CORS: the preflight answer allows a fixed list of headers and does not reflect what you asked for, so in a browser or in Unity WebGL a header outside that list stops the call even though the preflight itself reports 200. The list is: `Content-Type`, `Content-Encoding`, `X-Authentication`, `X-Authorization`, `X-PlayFabSDK`, `X-ReportErrorAsSuccess`, `X-SecretKey`, `X-EntityToken`, `Authorization`, `x-ms-app`, `x-ms-client-request-id`, `x-ms-user-id`, `traceparent`, `tracestate`, `Request-Id`.
 </Aside>
 
 To attach a header to some calls rather than every call, branch on `context.Call.Path` or on the request type: a stage sees the same typed call the transport does. Per-call metadata that PlayFab itself understands already has a first-class home, since most request models carry `CustomTags`.
