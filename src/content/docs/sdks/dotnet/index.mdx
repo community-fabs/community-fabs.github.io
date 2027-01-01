@@ -140,6 +140,23 @@ Console.WriteLine($"{login.PlayFabId} at {time.Time:O}");
 var playfab = new PlayFabApiClient(options).WithHttpClient(pollyClient);
 ```
 
+## Versioning
+
+The client is versioned on its own schedule, so the number describes it rather than a PlayFab
+release: `2.0.0` is the first release of this API, and a patch digit means a change
+to the client. Bringing in a change to PlayFab's API definitions bumps the patch by itself, so an
+upstream change is a release without anyone having to pick a number.
+
+The PlayFab revision a build implements travels as build metadata
+(`2.0.0+playfab-1.233.261204`), so any release can be traced back to the definitions
+behind it. That is metadata rather than part of the package version because NuGet disregards build
+metadata when comparing versions, and a version a feed cannot tell apart from its predecessor is a
+version that cannot be pushed.
+
+Requests report the PlayFab revision in the `X-PlayFabSDK` header rather than the
+client's own version, because the revision is what the requests speak. The sibling packages keep
+carrying PlayFab's number, as they always have.
+
 ## Next Steps
 
 * Learn how to configure [custom middleware](./middleware) for logging, retries, and request customization.
