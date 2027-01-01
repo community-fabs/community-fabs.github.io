@@ -1,9 +1,147 @@
 ---
 title: Getting Started
-description: Get started using community-fabs SDKs
+description: Get started using the community-fabs .NET SDK
 ---
 
-The .NET SDK actually consists of a handful of libraries:
-- `CommunityFabs.NET.Instance` - the "Instance APIs", similar to what's provided via the official PlayFab package
-- `CommunityFabs.NET.Common` - models, interfaces, and common utilities
-- `CommunityFabs.NET.Functions` - utilities for using PlayFab in Azure Functions
+import { Aside } from '@astrojs/starlight/components';
+
+Our .NET SDK is a modern, [open-source](https://github.com/community-fabs/playfab-csharp-sdk) client for PlayFab. Methods return their result directly instead of a wrapper you have to branch on, a failed call leaves by exception, and you can attach custom request middleware. It targets `netstandard2.0` and `net8.0`, and it creates area clients and serializes models without reflection, so it survives trimming and Native AOT.
+
+## Installation
+
+Install the SDK using the .NET CLI:
+
+```bash
+dotnet add package CommunityFabs.NET
+```
+
+## Packages
+
+- `CommunityFabs.NET` - the client API. Start here.
+- `CommunityFabs.NET.Common` - models, interfaces, and shared types. Referenced by the client, and it depends on nothing itself, so you can take the models on their own.
+- `CommunityFabs.NET.Functions` - utilities for using PlayFab in Azure Functions.
+- `CommunityFabs.NET.Instance` - the older API surface, similar to what's provided via the official PlayFab package. Superseded by `CommunityFabs.NET`.
+
+## Target frameworks
+
+`netstandard2.0` and `net8.0`.
+
+A `net8.0` consumer binds an assembly with no dependencies at all. The `netstandard2.0` asset carries `System.Text.Json` and its shims (`Microsoft.Bcl.AsyncInterfaces`, `System.Buffers`, `System.Memory`, `System.Numerics.Vectors`, `System.Runtime.CompilerServices.Unsafe`, `System.Text.Encodings.Web`, `System.Threading.Tasks.Extensions` and `Microsoft.NETCore.Platforms`), which is what lets the same package reach the older runtimes. A `net8.0` build inherits none of it.
+
+## Initialize the client
+
+Create a PlayFab client by providing your title ID and developer secret key.
+
+```csharp
+using CommunityFabs.NET;
+
+var playfab = new PlayFabApiClient(new PlayFabClientOptions
+{
+    TitleId = "YOUR_TITLE_ID",
+    DeveloperSecretKey = "YOUR_DEV_SECRET_KEY",
+});
+```
+
+The options are immutable and belong to the client, so two titles in one process can have different settings and nothing can change them from somewhere else mid-flight. There is no static configuration to initialize.
+
+## Create an API client
+
+Build the API area you want to use off the client.
+
+```csharp
+var clientApi = playfab.BuildClient<PlayFabClientApi>();
+```
+
+An area holds nothing but a reference back to the client, so build one wherever you need it rather than holding on to it. `BuildClient` takes any area, and all nineteen of them are generated: `Addon`, `Admin`, `Authentication`, `Client`, `CloudScript`, `Data`, `Economy`, `Events`, `Experimentation`, `Groups`, `Insights`, `Localization`, `Matchmaker`, `Multiplayer`, `Profiles`, `Progression`, `Server`, `State`, and `Sweepstakes`.
+
+## Make Your First Request
+
+All SDK methods are `async` and take an optional `CancellationToken`.
+
+```csharp
+using CommunityFabs.NET.Common.Models.Client;
+
+var login = await clientApi.LoginWithCustomIDAsync(new LoginWithCustomIDRequest
+{
+    TitleId = "YOUR_TITLE_ID",
+    CustomId = "test-custom-id",
+    CreateAccount = true,
+});
+
+Console.WriteLine(login.PlayFabId);
+```
+
+<Aside type="note">
+Login and register requests declare `TitleId` as a required member, so it has to be set on the request even though it is also in the client options. Most requests have no required members at all and can be called with no arguments.
+</Aside>
+
+A successful login stores the credentials it hands back on the client, so every area built from that client is signed in too.
+
+## Handle failures
+
+A failed call throws instead of returning a result you have to inspect.
+
+```csharp
+using CommunityFabs.NET;
+
+try
+{
+    await clientApi.LoginWithCustomIDAsync(new LoginWithCustomIDRequest
+    {
+        TitleId = "YOUR_TITLE_ID",
+        CustomId = "test-custom-id",
+    });
+}
+catch (PlayFabApiException e) when (e.IsRetryable)
+{
+    // The service was busy or unreachable. e.RetryAfterSeconds, if set, is the
+    // delay it asked for.
+}
+catch (PlayFabApiException e)
+{
+    Console.WriteLine($"{e.Code}: {e.Message}");
+    Console.WriteLine(e.RequestId);
+}
+```
+
+`PlayFabApiException` carries the PlayFab error code in `Code`, the HTTP status in `HttpStatus`, the service's request id in `RequestId`, per-field problems in `Details`, and the path of the call that failed in `ApiPath`. `PlayFabAuthenticationException` (a credential the client does not hold) and `PlayFabTransportException` (the request never got an answer) both derive from it, so one `catch` covers everything while code that cares about the difference can still test for it.
+
+## Complete Example
+
+```csharp
+using CommunityFabs.NET;
+using CommunityFabs.NET.Common.Models.Client;
+
+var playfab = new PlayFabApiClient(new PlayFabClientOptions
+{
+    TitleId = "YOUR_TITLE_ID",
+    DeveloperSecretKey = "YOUR_DEV_SECRET_KEY",
+});
+
+var clientApi = playfab.BuildClient<PlayFabClientApi>();
+
+var login = await clientApi.LoginWithCustomIDAsync(new LoginWithCustomIDRequest
+{
+    TitleId = "YOUR_TITLE_ID",
+    CustomId = "test-custom-id",
+    CreateAccount = true,
+});
+
+var time = await clientApi.GetTimeAsync();
+
+Console.WriteLine($"{login.PlayFabId} at {time.Time:O}");
+```
+
+## Bring your own HttpClient
+
+`WithHttpClient` is how Polly policies, proxies, or platform-specific handlers get in. The client is never disposed there, because it was not created there.
+
+```csharp
+var playfab = new PlayFabApiClient(options).WithHttpClient(pollyClient);
+```
+
+## Next Steps
+
+* Learn how to configure [custom middleware](./middleware) for logging, retries, and request customization.
+* Read about [trimming and Native AOT](./trimming) before shipping an IL2CPP or AOT build.
+* Explore the available PlayFab API suites.

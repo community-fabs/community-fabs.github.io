@@ -1,0 +1,287 @@
+---
+title: Request Middleware
+description: Learn how to intercept and modify PlayFab SDK requests and responses in .NET.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Request Middleware allows you to intercept and modify requests and responses made by the SDK. This can be useful for logging, retries, authentication, metrics collection, custom headers, and other cross-cutting concerns.
+
+A middleware is a class that implements `IPlayFabMiddleware`: it receives the outgoing call and a `next` handler, and returns a response. Because it is handed PlayFab's own vocabulary rather than raw HTTP, it can see the error code, the credentials, and the deserialized result.
+
+```csharp id="mw-overview"
+using CommunityFabs.NET;
+
+public sealed class MyMiddleware : IPlayFabMiddleware
+{
+    public async Task<PlayFabResponse> InvokeAsync(
+        PlayFabRequestContext context,
+        PlayFabNextHandler next,
+        CancellationToken cancellationToken)
+    {
+        // Run logic before the request
+        var response = await next(context, cancellationToken);
+
+        // Run logic after the request
+        return response;
+    }
+}
+```
+
+What a stage can change:
+
+- `context.Headers` - the headers to send. Names are matched case-insensitively.
+- `context.Request` - the body object about to be serialized. Assign to it to rewrite the call.
+- `context.Call.Path` and `context.Call.Auth` - which endpoint this is and which credential it needs.
+- `context.AuthContext` - the credentials currently held.
+- `context.ResultType` and `context.SerializerOptions` - what the `data` payload will be read into, and with what settings.
+
+## Registering Middleware
+
+Middleware is attached to the client using the `WithMiddleware` method.
+
+```csharp id="mw-register"
+using CommunityFabs.NET;
+
+var playfab = new PlayFabApiClient(new PlayFabClientOptions
+{
+    TitleId = "YOUR_TITLE_ID",
+    DeveloperSecretKey = "YOUR_DEV_SECRET_KEY",
+}).WithMiddleware(new MyMiddleware());
+```
+
+A stateless stage can be registered by type instead, which constructs it with its parameterless constructor.
+
+```csharp id="mw-register-generic"
+var playfab = new PlayFabApiClient(options).WithMiddleware<MyMiddleware>();
+```
+
+Anything configurable takes an instance, because a generic registration cannot pass it a retry count or a header value.
+
+Multiple middleware can be chained together.
+
+```csharp id="mw-multiple"
+var playfab = new PlayFabApiClient(options)
+    .WithMiddleware(new LoggerMiddleware())
+    .WithMiddleware(new RetryMiddleware(3))
+    .WithMiddleware(new MetricsMiddleware());
+```
+
+Middleware executes in the order it is registered, and configuration has to happen before the first call: the pipeline is built once, and adding a stage afterwards throws rather than being quietly ignored, because a stage that never runs is the kind of bug that costs a day to find. Build a second client if you need a different pipeline.
+
+## Logging Requests and Responses
+
+A simple logging middleware can help with debugging and development.
+
+```csharp id="mw-logger"
+using CommunityFabs.NET;
+
+public sealed class LoggerMiddleware : IPlayFabMiddleware
+{
+    public async Task<PlayFabResponse> InvokeAsync(
+        PlayFabRequestContext context,
+        PlayFabNextHandler next,
+        CancellationToken cancellationToken)
+    {
+        Console.WriteLine($"-> {context.Call.Path}");
+
+        try
+        {
+            var response = await next(context, cancellationToken);
+            Console.WriteLine($"<- {context.Call.Path} {response.HttpStatus}");
+
+            return response;
+        }
+        catch (PlayFabApiException e)
+        {
+            Console.WriteLine($"!! {context.Call.Path} {e.Code}");
+
+            throw;
+        }
+    }
+}
+```
+
+## Retrying Failed Requests
+
+Middleware is where retries belong, and `PlayFabApiException.IsRetryable` is where the decision already lives: it is true for timeouts, throttling, server errors, and the specific PlayFab codes that mean "come back later". That is a better basis than an HTTP status, because PlayFab reports some of those in the body.
+
+```csharp id="mw-retry"
+using CommunityFabs.NET;
+
+public sealed class RetryMiddleware(int retries) : IPlayFabMiddleware
+{
+    public async Task<PlayFabResponse> InvokeAsync(
+        PlayFabRequestContext context,
+        PlayFabNextHandler next,
+        CancellationToken cancellationToken)
+    {
+        PlayFabApiException? lastError = null;
+
+        for (var attempt = 0; attempt <= retries; attempt++)
+        {
+            try
+            {
+                return await next(context, cancellationToken);
+            }
+            catch (PlayFabApiException e) when (e.IsRetryable)
+            {
+                lastError = e;
+
+                if (e.RetryAfterSeconds is { } seconds)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(seconds), cancellationToken);
+                }
+            }
+        }
+
+        throw lastError!;
+    }
+}
+```
+
+The stages that attach the credential are installed inside yours, so a retry re-applies whatever the client holds at that moment. That is what lets a retry pick up a session ticket that a concurrent login refreshed rather than replaying the one it captured.
+
+## Adding Custom Headers
+
+Middleware modifies outgoing requests through `context.Headers`, which is the only place headers come from.
+
+```csharp id="mw-headers"
+using CommunityFabs.NET;
+
+public sealed class HeaderMiddleware(string name, string value) : IPlayFabMiddleware
+{
+    public Task<PlayFabResponse> InvokeAsync(
+        PlayFabRequestContext context,
+        PlayFabNextHandler next,
+        CancellationToken cancellationToken)
+    {
+        context.Headers[name] = value;
+
+        return next(context, cancellationToken);
+    }
+}
+```
+
+<Aside type="caution">
+  PlayFab may reject requests with unexpected headers or malformed request bodies, so be cautious when modifying requests via middleware. Always refer to the API documentation to ensure your headers and payloads are allowed.
+</Aside>
+
+To attach a header to some calls rather than every call, branch on `context.Call.Path` or on the request type: a stage sees the same typed call the transport does. Per-call metadata that PlayFab itself understands already has a first-class home, since most request models carry `CustomTags`.
+
+<Aside type="note">
+Headers have no per-call parameter to pass them through. Every method signature in `CommunityFabs.NET.Instance` ends with an `extraHeaders` dictionary; here that is a middleware's job, which is what lets one place add a correlation id to every call instead of every call site.
+</Aside>
+
+## Measuring Request Duration
+
+You can use middleware to collect performance metrics.
+
+```csharp id="mw-metrics"
+using System.Diagnostics;
+using CommunityFabs.NET;
+
+public sealed class MetricsMiddleware : IPlayFabMiddleware
+{
+    public async Task<PlayFabResponse> InvokeAsync(
+        PlayFabRequestContext context,
+        PlayFabNextHandler next,
+        CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+
+        try
+        {
+            return await next(context, cancellationToken);
+        }
+        finally
+        {
+            stopwatch.Stop();
+
+            Console.WriteLine($"{context.Call.Path} completed in {stopwatch.Elapsed.TotalMilliseconds:F2}ms");
+        }
+    }
+}
+```
+
+Headers the SDK adds itself are visible on `context.Headers` after you await `next`, so a stage outside them can still report what was actually sent.
+
+## Reading the Result
+
+`PlayFabResponse` carries the deserialized result as an `object`. A stage that wraps a known area can cast it through `As<T>`.
+
+```csharp id="mw-typed"
+using CommunityFabs.NET;
+using CommunityFabs.NET.Common.Models.Client;
+
+public sealed class LoginAuditor : IPlayFabMiddleware
+{
+    public async Task<PlayFabResponse> InvokeAsync(
+        PlayFabRequestContext context,
+        PlayFabNextHandler next,
+        CancellationToken cancellationToken)
+    {
+        var response = await next(context, cancellationToken);
+
+        if (context.ResultType == typeof(LoginResult))
+        {
+            var login = response.As<LoginResult>();
+
+            Console.WriteLine($"{login.PlayFabId} signed in, newly created: {login.NewlyCreated}");
+        }
+
+        return response;
+    }
+}
+```
+
+A stage can also skip the request altogether by returning a `PlayFabResponse` without calling `next`, which is how you would serve a cached result or stub the SDK out in a test.
+
+## Middleware Execution Order
+
+Middleware wraps around subsequent middleware in the chain.
+
+Given:
+
+```csharp id="mw-order"
+new PlayFabApiClient(options)
+    .WithMiddleware(new MiddlewareA())
+    .WithMiddleware(new MiddlewareB())
+    .WithMiddleware(new MiddlewareC());
+```
+
+Execution order:
+
+```text
+MiddlewareA (before)
+  MiddlewareB (before)
+    MiddlewareC (before)
+      credential and version headers, then the API request
+    MiddlewareC (after)
+  MiddlewareB (after)
+MiddlewareA (after)
+```
+
+The first stage you add is the outermost: it is the first a call enters and the last it leaves. This pattern allows middleware to perform work both before and after a request is executed.
+
+## Common Use Cases
+
+Middleware can be used for things like:
+
+* Request and response logging
+* Automatic retries
+* Custom authentication
+* Adding request headers
+* Metrics and telemetry collection
+* Error tracking
+* Request timing and profiling
+* Distributed tracing
+* Caching and short-circuiting
+
+## Best Practices
+
+* Keep middleware focused on a single responsibility.
+* Prefer a class with constructor arguments over a generic registration when the stage needs configuration.
+* Only retry calls that are safe to repeat; a login is idempotent in practice, most writes are not.
+* Always rethrow errors unless you intentionally want to swallow them, and rethrow the `PlayFabApiException` rather than a new one so the request id survives.
+* Keep logging and telemetry lightweight in production environments.

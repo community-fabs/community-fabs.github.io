@@ -1,0 +1,70 @@
+---
+title: Trimming and Native AOT
+description: How the community-fabs .NET SDK behaves under trimming, Native AOT, and Unity IL2CPP.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The `net8.0` asset is trim and Native AOT compatible, and the build enforces it: the analyzers are on, so reintroducing a call that reflects fails the build rather than surfacing later on a device. Two things would otherwise leave the linker guessing.
+
+## Creating an area client
+
+An area is created through a `new()` constraint, which compiles to a direct allocation, so an area constructor is referenced like any other call.
+
+```csharp
+var clientApi = playfab.BuildClient<PlayFabClientApi>();
+
+// The same construction written out.
+var clientApi2 = new PlayFabClientApi { Client = playfab };
+```
+
+## Serializing models
+
+Each area carries its own generated JSON metadata, registered for the types that area declares plus the collections and nullable enums its properties imply. The area hands its context to the pipeline, so the metadata an application reaches is the metadata for the areas it calls.
+
+That is the whole reason the metadata is split per area rather than kept in one registry: a context is a class, and a class nothing references is a class a linker removes. Measured on a trimmed self-contained build, totalling the PlayFab assemblies. The build was Debug, so read the absolute figures as pessimistic and the comparison as the point.
+
+| Areas called | Per-area contexts | One flat registry |
+| --- | --- | --- |
+| One small area | about 0.1 MB | 10.7 MB |
+| Two areas | about 2.2 MB | 10.7 MB |
+| Six areas | about 8.7 MB | 10.7 MB |
+
+A flat registry costs the same however much of it you use, because the class holds every area and can only be kept whole. Split per area, the price follows what you call, and crosses over somewhere around six areas; calling all nineteen costs about what an untrimmed build costs, a little under 12 MB. So the split is a gain and never a loss, and you do not have to decide up front how many areas you will end up calling.
+
+Nothing has to be named by hand. The area's generated metadata is consulted ahead of any resolvers you configure, and reflection is appended after them, so your own `JsonSerializerOptions` still bind. If you pass options to the client they are copied rather than adopted, so the instance stays yours to reuse.
+
+## The members typed object
+
+A handful of PlayFab members are typed `object` and carry values no source generator can have seen. `RunCloudScriptRequest.Params` is the notable one, along with a few `FunctionParameter` fields. Those are the only members whose metadata cannot be generated ahead of time, and the reflection resolver exists for them.
+
+<Aside type="note">
+On the response side the same members are harmless: an untyped `data` payload arrives as a `JsonElement`, which needs no metadata of yours. It is only request bodies that carry a type you chose.
+</Aside>
+
+If your build trims reflection entirely, register the types you put behind those members on a context of your own and add it to the options you pass to the client:
+
+```csharp
+[JsonSerializable(typeof(MyCloudScriptArgs))]
+internal partial class MyAppJsonContext : JsonSerializerContext
+{
+}
+
+var options = new PlayFabClientOptions
+{
+    TitleId = "YOUR_TITLE_ID",
+    SerializerOptions = new JsonSerializerOptions
+    {
+        PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = MyAppJsonContext.Default,
+    },
+};
+```
+
+## Unity and IL2CPP
+
+IL2CPP is a different toolchain from Native AOT, so the claim above does not automatically transfer to it, but it benefits from both properties for the same reason: neither the area constructors nor the model metadata depends on a linker being able to follow a reflection call.
+
+<Aside type="caution">
+Per-area metadata is a size win in a trimmed build, not a correctness one. A build that calls every area pays for every area, so if you are choosing between one client and several because of binary size, the number that matters is the one for the areas you actually call.
+</Aside>
